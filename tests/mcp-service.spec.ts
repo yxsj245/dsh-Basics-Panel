@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { registerMcp } from '../src/features/mcp/mcp-service.ts'
 import { resolveBasicsConfig } from '../src/config.ts'
 import type { Context } from '../src/context-types.ts'
+import type { McpList } from '../src/client/api.ts'
 
 // One file declares the same server name twice: once as a profile row and once
 // inside a preset declaration. That is the case the scope-aware lookup exists for.
@@ -43,7 +44,6 @@ const BROKEN_DECLARATION = `- insert:
 function ctxOf(services: Record<string, unknown>): Context {
   return {
     get: (name: string) => services[name],
-    tools: { schemas: () => [] },
   } as unknown as Context
 }
 
@@ -68,20 +68,26 @@ const api = (ctx: Context): Record<string, (payload: unknown) => Promise<unknown
   registerMcp({ ctx, resolved: resolveBasicsConfig(), sessionCwdOf: () => 'C:/fallback' }) as never
 )
 
-interface ListResult {
-  groups: { scope: string, scopeLabel: string, path: string, readOnly: boolean, servers: { serverName: string, args?: string[], url?: string, runtime: { mounted: boolean, toolCount: number, probe: string } }[] }[]
-}
+type ListResult = McpList
 
 let home: string
 let patchPath: string
+let otherPatchPath: string
 let previousHome: string | undefined
+let previousProfile: string | undefined
 
 beforeAll(async () => {
   home = await mkdtemp(join(tmpdir(), 'basics-mcp-'))
   previousHome = process.env.DSH_HOME
+  previousProfile = process.env.DSH_PROFILE
   process.env.DSH_HOME = home
+  delete process.env.DSH_PROFILE
   patchPath = join(home, 'profiles', 'web', 'cordis.patch.yml')
-  await mkdir(join(home, 'profiles', 'web'), { recursive: true })
+  otherPatchPath = join(home, 'profiles', 'desktop', 'cordis.patch.yml')
+  await Promise.all([
+    mkdir(join(home, 'profiles', 'web'), { recursive: true }),
+    mkdir(join(home, 'profiles', 'desktop'), { recursive: true }),
+  ])
 })
 
 beforeEach(async () => {
@@ -91,6 +97,8 @@ beforeEach(async () => {
 afterAll(async () => {
   if (previousHome === undefined) delete process.env.DSH_HOME
   else process.env.DSH_HOME = previousHome
+  if (previousProfile === undefined) delete process.env.DSH_PROFILE
+  else process.env.DSH_PROFILE = previousProfile
   await rm(home, { recursive: true, force: true })
 })
 
@@ -102,15 +110,15 @@ describe('mcp.list preset status', () => {
   }
 
   it('reads an active preset row as mounted', async () => {
-    expect(await presetRow(2)).toEqual({ mounted: true, toolCount: 0, probe: 'preset' })
+    expect(await presetRow(2)).toEqual({ mounted: true, probe: 'preset' })
   })
 
   it('reads a pending preset row as not mounted', async () => {
-    expect(await presetRow(0)).toEqual({ mounted: false, toolCount: 0, probe: 'preset' })
+    expect(await presetRow(0)).toEqual({ mounted: false, probe: 'preset' })
   })
 
   it('reports an unknown probe when the inventory has no fiber state', async () => {
-    expect(await presetRow(undefined)).toEqual({ mounted: false, toolCount: 0, probe: 'unknown' })
+    expect(await presetRow(undefined)).toEqual({ mounted: false, probe: 'unknown' })
   })
 
   it('reports an unknown probe when the inventory throws', async () => {
@@ -119,12 +127,61 @@ describe('mcp.list preset status', () => {
     expect(result.groups.find(item => item.scope === 'preset')!.servers[0]!.runtime.probe).toBe('unknown')
   })
 
-  it('keeps the profile row on the global probe', async () => {
-    const result = await api(ctxOf({ agentPresets: roster(2) }))['mcp.list']!({}) as ListResult
-    const profile = result.groups.find(item => item.scope === 'profile')!
-    expect(profile.servers.map(server => server.runtime.probe)).toEqual(['global'])
-    expect(profile.servers[0]!.serverName).toBe('dup')
+  it('宿主没有工具 Shell 的 DSH_PROFILE 时，仍能识别当前 profile 的激活状态', async () => {
+    const loader = { entries: () => [{
+      options: { name: '@deepseek-ai/dsh-mcp-client', id: 'mcp-dup', config: { serverName: 'dup' } },
+      disabled: false, fiber: { state: 2 },
+    }] }
+    await writeFile(otherPatchPath, WEB_PATCH, 'utf8')
+    try {
+      const profileContext = { patchPath, home, overlayPaths: [] }
+      const tools = { getAll: () => ['mcp__dup__one', 'mcp__dup__two', 'mcp__dup2__one', 'shell'].map(name => ({ name })) }
+      const result = await api(ctxOf({ agentPresets: roster(2), loader, profileContext, tools }))['mcp.list']!({}) as ListResult
+      const profile = result.groups.find(item => item.scope === 'profile' && item.path === patchPath)!
+      const other = result.groups.find(item => item.scope === 'profile' && item.path === otherPatchPath)!
+      const preset = result.groups.find(item => item.scope === 'preset' && item.path === patchPath)!
+      expect(profile.servers.map(server => server.runtime)).toEqual([{ mounted: true, probe: 'global', registeredToolCount: 2 }])
+      expect(other.servers.map(server => server.runtime)).toEqual([{ mounted: false, probe: 'unknown' }])
+      expect(preset.servers.map(server => server.runtime)).toEqual([{ mounted: true, probe: 'preset' }])
+    } finally {
+      await rm(otherPatchPath)
+    }
   })
+})
+
+it.each([
+  { scenario: 'PTC 根只公开程序入口', tool: 'run_code' },
+  { scenario: '按需加载器不是服务器工具', tool: 'mcp__dup__load_tools', toolLoading: 'on-demand' },
+  { scenario: '命名空间前缀重叠时不猜测归属', tool: 'mcp__dup__other__read', collidingName: 'dup__other' },
+  { scenario: '工具根暂不可用不影响激活状态', tool: undefined },
+])('不报告无法核实的数量：$scenario', async ({ tool, toolLoading, collidingName }) => {
+  const loader = { entries: () => [{
+    options: { name: '@deepseek-ai/dsh-mcp-client', id: 'mcp-dup', config: { serverName: 'dup' } },
+    disabled: false, fiber: { state: 2, effectiveConfig: { toolLoading } },
+  }] }
+  const tools = { getAll: () => {
+    if (tool === undefined) throw new Error('工具根尚未就绪')
+    return [{ name: tool }]
+  } }
+  const mcpManager = { list: () => collidingName === undefined ? [] : [
+    { name: collidingName, configured: true, status: { state: 'connected', toolCount: 1 } },
+  ] }
+  const profileContext = { patchPath, home, overlayPaths: [] }
+  const result = await api(ctxOf({ loader, tools, profileContext, mcpManager }))['mcp.list']!({}) as ListResult
+  expect(result.groups.find(item => item.scope === 'profile')!.servers[0]!.runtime).toEqual({ mounted: true, probe: 'global' })
+})
+
+it('只发布 DSH 托管服务器的运行状态，不泄露授权信息或诊断', async () => {
+  const mcpManager = { list: () => [
+    { name: 'zero-tools', configured: true, status: { state: 'connected', toolCount: 0 }, authorization: { authorizationUrl: '不应发送' } },
+    { name: 'pending', configured: true, status: { state: 'waiting-credentials', lastError: '不应发送' } },
+    { name: 'removed', configured: false, status: { state: 'closed' } },
+  ] }
+  const result = await api(ctxOf({ mcpManager }))['mcp.list']!({}) as ListResult
+  expect(result.managed).toEqual([
+    { name: 'zero-tools', state: 'connected', toolCount: 0 }, { name: 'pending', state: 'waiting-credentials' },
+  ])
+  expect(JSON.stringify(result)).not.toContain('不应发送')
 })
 
 describe('mcp.setEnabled scope targeting', () => {
@@ -157,9 +214,30 @@ describe('mcp.setEnabled scope targeting', () => {
   it('rejects a preset id that does not hold the row', async () => {
     await expect(toggle('other', 'mcp-dup-preset')).rejects.toThrow(/未找到/)
   })
+
+  it('不会因不同作用域存在同名行而忽略失效的行 ID', async () => {
+    await expect(toggle(undefined, 'mcp-dup-preset')).rejects.toThrow(/未找到/)
+    expect(await readFile(patchPath, 'utf8')).toBe(WEB_PATCH)
+  })
 })
 
 describe('MCP 脱敏展示与保存', () => {
+  it('修改 env 时保留未改密钥并拒绝无效字段或新增占位符', async () => {
+    await writeFile(patchPath, JSON.stringify([{ id: 'stdio-row', name: '@deepseek-ai/dsh-mcp-client', config: {
+      serverName: 'local', transport: 'stdio', command: 'node', env: { API_KEY: 'secret-value' },
+    } }]))
+    const save = api(ctxOf({}))['mcp.save']!
+    const target = { path: patchPath, rowId: 'stdio-row', serverName: 'local' }
+    await save({ ...target, patch: { env: { API_KEY: '••••', OTHER: 'changed' } } })
+    const saved = await readFile(patchPath, 'utf8')
+    expect(saved).toContain('secret-value')
+    expect(saved).toContain('changed')
+    for (const patch of [{ env: { NEW: '••••' } }, { args: [1] }, { transport: 'unknown' }, { transport: 'streamable-http' }]) {
+      await expect(save({ ...target, patch })).rejects.toMatchObject({ code: 'bad-request' })
+    }
+    expect(await readFile(patchPath, 'utf8')).toBe(saved)
+  })
+
   it('等号参数和 URL 查询凭据不出现在列表中，原样保存保持原值', async () => {
     const rawArgs = ['--token=argument-secret', '--host', 'example.com']
     const rawUrl = 'https://example.com/mcp?access_token=query-secret&mode=sse'

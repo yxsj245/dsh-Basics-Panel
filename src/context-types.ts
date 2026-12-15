@@ -3,11 +3,10 @@
  * 不再依赖独立的旧 npm cordis；这里只声明本插件实际消费的服务切面。
  * 各切面由真实运行时契约测试验证，避免仅凭本地结构类型误报兼容：
  * - webServer: @deepseek-ai/dsh-host-webserver (the WebServer)
- * - sessions: host side @deepseek-ai/dsh-session (SessionStore), client side
+ * - sessions: host side @deepseek-ai/dsh-session-store (SessionStore), client side
  *   the runtime ISessions list feed
- * - connection: @deepseek-ai/dsh-client-connection (来源校验、认证与 Peer 身份)
- * - skills: @deepseek-ai/dsh-skill (the layered skill registry)
- * - tools: @deepseek-ai/dsh-tools (ToolRuntime; `schemas()` for MCP status)
+* - skills: @deepseek-ai/dsh-skill (the layered skill registry)
+ * - mcpManager: @deepseek-ai/dsh-mcp-manager（托管服务器的实时状态）
  * - loader: @deepseek-ai/cordis-plugin-loader (mounted entry tree)
  * - agentPresets: @deepseek-ai/dsh-agent-preset-registry (optional roster; the
  *   package was renamed from `dsh-agent-presets`, the service name did not change)
@@ -21,7 +20,7 @@
  * - locale: the client runtime locale service
  * Drift from upstream is contained to this file.
  *
- * 0.4.3 起要求 DSH >=0.2.2-rc.1 <0.3.0-0，宿主认证统一走 Connection。
+ * 管理路由使用 WebServer 已准入的 Peer，不在路由中重复认证。
  * 公开服务使用面在 tests/dsh-runtime.spec.ts 对真实宿主验证；显式指定
  * DSH_RUNTIME_NODE_MODULES 后，服务缺失必须失败，不允许静默跳过。
  *
@@ -46,11 +45,17 @@ export interface BasicsHttpResponse {
   end(body?: string | Uint8Array): void
 }
 
+/** 管理路由只读取已准入 Peer 的身份类别。 */
+export interface BasicsPeer {
+  readonly principal: { readonly kind: string }
+}
+
 /** One named webserver route (mirror of the host-webserver WebRoute). */
 export interface BasicsWebRoute {
   kind: 'exact' | 'prefix'
   path: string
-  handler: (req: BasicsHttpRequest, res: BasicsHttpResponse) => void | Promise<void>
+  auth: 'required'
+  handler: (req: BasicsHttpRequest, res: BasicsHttpResponse, peer?: BasicsPeer) => void | Promise<void>
 }
 
 /** The webServer service face this plugin uses. */
@@ -58,16 +63,10 @@ export interface BasicsWebServer {
   register(route: BasicsWebRoute): () => void
 }
 
-/** 宿主 Connection 统一负责 Host/Origin 栅栏、Cookie/API 凭据和 Peer 身份。 */
-export interface BasicsHostConnection {
-  admit(request: Pick<BasicsHttpRequest, 'headers'>):
-    | { readonly rejection: 401 | 403 }
-    | { readonly peer: { readonly principal: { readonly kind: string } } }
-}
-
 /** A published session's header slice the host reads (authoritative cwd). */
 export interface BasicsSessionHeader {
   cwd?: string
+  parentSession?: string
 }
 
 /** The host session store face (`ctx.sessions.get(id)` returns the live session). */
@@ -105,15 +104,14 @@ export interface BasicsSkillRegistry {
   get(name: string, options?: { cwd?: string; scope?: ScopeKey }): Promise<SkillDefinition | undefined>
 }
 
-/** One visible tool schema (mirror of dsh-tools' `schemas()` row). */
-export interface VisibleToolSchema {
-  name: string
-  description?: string
-}
-
-/** The `ctx.tools` face this plugin uses. */
-export interface BasicsToolRuntime {
-  schemas(): VisibleToolSchema[]
+/** 托管服务器只读取状态，不读取配置、授权链接或错误详情。 */
+export interface BasicsMcpManager {
+  list(): readonly {
+    name: string
+    configured: boolean
+    status: { state: 'connected'; toolCount: number }
+      | { state: 'connecting' | 'reconnecting' | 'waiting-credentials' | 'waiting-authorization' | 'failed' | 'closed' | 'disabled' }
+  }[]
 }
 
 /** One loader entry option slice (mirror of cordis-plugin-loader EntryOptions). */
@@ -132,6 +130,7 @@ export interface LoaderEntry {
   options: LoaderEntryOptions
   /** Effective disabled state (self or an owning parent entry). */
   disabled: boolean
+  fiber?: { state: number; effectiveConfig?: unknown }
 }
 
 /** The `ctx.loader` face this plugin uses (the mounted entry tree). */
@@ -213,22 +212,21 @@ export type ScopeKey = object
 export interface BasicsAgent extends ScopeKey {
   readonly status: 'idle' | 'running'
   /** Shared agent/session identity (reported when this Agent backs a scope fallback). */
-  readonly id?: string
+  readonly id: string
+  readonly session: { readonly header: BasicsSessionHeader }
 }
 
 /**
  * The optional `ctx.agents` face: the live Agent registry. `get()` returns the
  * Agent — which doubles as the skill-scope key — or undefined when no Agent is
  * attached to that session in THIS process (a merely stored session has none).
- * `roots()`/`list()` back the scope fallback used when the client cannot name
+ * `list()` backs the scope fallback used when the client cannot name
  * the session it is rendering (see features/skills/skills-service.ts).
  */
 export interface BasicsAgents {
   get(id: string): BasicsAgent | undefined
-  /** Every live top-level Agent, in registration order. */
-  roots?(): BasicsAgent[]
   /** Every live Agent, in registration order. */
-  list?(): BasicsAgent[]
+  list(): BasicsAgent[]
 }
 
 /** One Workspace's session account (subset of dsh-workspace's `Workspace`). */
@@ -254,6 +252,7 @@ export interface BasicsWorkspaceRegistry {
 
 /** One stored-session observation (mirror of dsh-session-persistence's snapshot). */
 export interface BasicsStoredSession {
+  readonly formatStatus?: 'current' | 'migration-required'
   readonly header: {
     readonly id: string
     readonly cwd?: string
@@ -346,11 +345,13 @@ declare module '@deepseek-ai/cordis' {
   interface Context {
     webServer: BasicsWebServer
     sessions: BasicsSessionStore & BasicsSessionsService
-    /** 宿主侧认证与来源校验，不再依赖已移除的 webRuntime。 */
-    connection: BasicsHostConnection
     skills: BasicsSkillRegistry
-    tools: BasicsToolRuntime
+    mcpManager?: BasicsMcpManager
+    /** 宿主根实际公开的工具；PTC 根不会枚举程序内绑定。 */
+    tools?: { getAll(): readonly { readonly name: string }[] }
     loader: BasicsLoader
+    /** 启动器提供的实际组合来源；工具 Shell 的环境变量不是宿主运行事实。 */
+    profileContext?: { readonly patchPath: string; readonly home: string; readonly overlayPaths: readonly string[] }
     /** The agent-preset roster (host side); optional — presets degrade to a directory scan. */
     agentPresets?: BasicsAgentPresets
     /** The live agent registry (host side); resolves a session's Agent (scope key) for skill reads. */

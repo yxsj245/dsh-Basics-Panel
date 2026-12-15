@@ -6,7 +6,7 @@
  */
 import { useEffect, useRef, useState } from 'react'
 import type { Context } from '../../../context-types.ts'
-import { api, BasicsApiError, type McpGroup, type McpServerRow } from '../../api.ts'
+import { api, BasicsApiError, type McpGroup, type McpList, type McpServerRow } from '../../api.ts'
 import { t } from '../../locales.ts'
 import { Toggle, StatusDot } from '../../shared.tsx'
 import css from '../../panel.module.css'
@@ -18,15 +18,20 @@ function scopeLabel(group: McpGroup): string {
 
 function statusOf(server: McpServerRow): { kind: 'connected' | 'enabled' | 'disabled'; text: string } {
   if (server.disabled) return { kind: 'disabled', text: t('mcpDisabled') }
-  // A preset-scope server starts inside its session's scoped world, so the host
-  // registry cannot count its tools; never report "not active" for that.
-  if (server.runtime.probe === 'unknown') return { kind: 'enabled', text: t('mcpPresetScoped') }
-  if (server.runtime.mounted && server.runtime.toolCount > 0) {
-    return { kind: 'connected', text: `${t('mcpConnected')} · ${t('mcpTools', { count: server.runtime.toolCount })}` }
+  if (server.runtime.probe === 'unknown') return { kind: 'enabled', text: t('mcpStatusUnknown') }
+  if (server.runtime.mounted) {
+    const count = server.runtime.registeredToolCount
+    const text = count === undefined ? t('mcpEnabled') : `${t('mcpEnabled')} · ${t('mcpRegisteredTools', { count })}`
+    return { kind: 'enabled', text }
   }
-  if (server.runtime.mounted) return { kind: 'enabled', text: t('mcpEnabled') }
   return { kind: 'disabled', text: t('mcpNotMounted') }
 }
+
+const MANAGED_LABELS = {
+  connected: 'mcpConnected', connecting: 'mcpConnecting', reconnecting: 'mcpReconnecting',
+  'waiting-credentials': 'mcpWaitingCredentials', 'waiting-authorization': 'mcpWaitingAuthorization',
+  failed: 'mcpConnectionFailed', closed: 'mcpClosed', disabled: 'mcpDisabled',
+} as const satisfies Record<McpList['managed'][number]['state'], Parameters<typeof t>[0]>
 
 /** Whether two views address the same composition row. */
 function sameRow(left: McpServerRow, right: McpServerRow): boolean {
@@ -98,8 +103,10 @@ function McpEditor(props: { group: McpGroup; server: McpServerRow; onDone: (save
   const [serverName, setServerName] = useState(server.serverName)
   const [transport, setTransport] = useState(server.transport)
   const [command, setCommand] = useState(server.command ?? '')
-  const [argsText, setArgsText] = useState(server.args !== undefined ? JSON.stringify(server.args) : '')
-  const [envText, setEnvText] = useState(server.env !== undefined ? JSON.stringify(server.env, null, 2) : '')
+  const originalArgs = server.args !== undefined ? JSON.stringify(server.args) : ''
+  const originalEnv = server.env !== undefined ? JSON.stringify(server.env, null, 2) : ''
+  const [argsText, setArgsText] = useState(originalArgs)
+  const [envText, setEnvText] = useState(originalEnv)
   const [url, setUrl] = useState(server.url ?? '')
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -107,41 +114,36 @@ function McpEditor(props: { group: McpGroup; server: McpServerRow; onDone: (save
   const save = (): void => {
     setError(null)
     let args: string[] | null = null
-    if (argsText.trim() !== '') {
+    if (transport === 'stdio' && argsText.trim() !== '') {
       try {
         const value: unknown = JSON.parse(argsText)
-        if (!Array.isArray(value)) throw new Error('not-array')
-        args = value as string[]
+        if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) throw new Error('invalid-args')
+        args = value
       } catch {
         setError('args 必须是 JSON 数组，例如 ["-y","@x/mcp"]')
         return
       }
     }
     let env: Record<string, string> | null = null
-    if (envText.trim() !== '') {
+    if (transport === 'stdio' && envText.trim() !== '') {
       try {
         const value: unknown = JSON.parse(envText)
-        if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('not-object')
+        if (value === null || typeof value !== 'object' || Array.isArray(value) || !Object.values(value).every(item => typeof item === 'string')) throw new Error('invalid-env')
         env = value as Record<string, string>
       } catch {
         setError('env 必须是 JSON 对象，例如 {"KEY":"value"}')
         return
       }
     }
-    // 仍为脱敏占位符的键保持不变 → 从 patch 移除，保留原值。
-    if (env !== null) {
-      for (const key of Object.keys(env)) {
-        if (env[key] === MASK) delete env[key]
-      }
-    }
+    // 暂不清除切换传输前的字段；只发送当前传输方式中明确修改的字段。
     setSaving(true)
     api.mcpSave(group.path, server.rowId, server.serverName, {
-      serverName,
-      transport,
-      command: command.trim() === '' ? null : command,
-      args,
-      env,
-      url: url.trim() === '' ? null : url,
+      ...(serverName !== server.serverName ? { serverName } : {}),
+      ...(transport !== server.transport ? { transport } : {}),
+      ...(transport === 'stdio' && command !== (server.command ?? '') ? { command } : {}),
+      ...(transport === 'stdio' && argsText !== originalArgs ? { args } : {}),
+      ...(transport === 'stdio' && envText !== originalEnv ? { env } : {}),
+      ...(transport === 'streamable-http' && url !== (server.url ?? '') ? { url } : {}),
     }, presetOf(group))
       .then(() => { onDone(true) })
       .catch((caught: unknown) => {
@@ -161,10 +163,10 @@ function McpEditor(props: { group: McpGroup; server: McpServerRow; onDone: (save
         <select className={css.input} value={transport} onChange={event => { setTransport(event.currentTarget.value as McpServerRow['transport']) }}>
           <option value="stdio">stdio</option>
           <option value="streamable-http">streamable-http</option>
-          <option value="unknown">unknown</option>
+          {transport === 'unknown' && <option value="unknown" disabled>—</option>}
         </select>
       </div>
-      <div className={css.field}>
+      {transport === 'stdio' && <><div className={css.field}>
         <span className={css.fieldLabel}>command</span>
         <input className={`${css.input} ${css.textareaMono}`} value={command} onChange={event => { setCommand(event.currentTarget.value) }} />
       </div>
@@ -173,17 +175,17 @@ function McpEditor(props: { group: McpGroup; server: McpServerRow; onDone: (save
         <textarea className={`${css.textarea} ${css.textareaMono}`} value={argsText} onChange={event => { setArgsText(event.currentTarget.value) }} />
       </div>
       <div className={css.field}>
-        <span className={css.fieldLabel}>env（JSON 对象，•••• 保留原值）</span>
+        <span className={css.fieldLabel}>env（JSON 对象，{MASK} 保留原值）</span>
         <textarea className={`${css.textarea} ${css.textareaMono}`} style={{ minHeight: 80 }} value={envText} onChange={event => { setEnvText(event.currentTarget.value) }} />
-      </div>
-      <div className={css.field}>
+      </div></>}
+      {transport === 'streamable-http' && <div className={css.field}>
         <span className={css.fieldLabel}>url</span>
         <input className={`${css.input} ${css.textareaMono}`} value={url} onChange={event => { setUrl(event.currentTarget.value) }} />
-      </div>
+      </div>}
       {error !== null && <div className={css.error} role="alert">{error}</div>}
       <div className={css.editorActions}>
         <button type="button" className={css.button} onClick={() => { onDone(false) }}>取消</button>
-        <button type="button" className={`${css.button} ${css.buttonPrimary}`} disabled={saving} onClick={save}>保存</button>
+        <button type="button" className={`${css.button} ${css.buttonPrimary}`} disabled={saving || transport === 'unknown'} onClick={save}>保存</button>
       </div>
     </div>
   )
@@ -191,6 +193,7 @@ function McpEditor(props: { group: McpGroup; server: McpServerRow; onDone: (save
 
 export function McpSection(_props: { ctx: Context }) {
   const [groups, setGroups] = useState<McpGroup[] | null>(null)
+  const [managed, setManaged] = useState<McpList['managed']>([])
   const [error, setError] = useState<string | null>(null)
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [busy, setBusy] = useState<Set<string>>(new Set())
@@ -201,7 +204,7 @@ export function McpSection(_props: { ctx: Context }) {
   const load = (): void => {
     setError(null)
     api.mcpList()
-      .then(result => { setGroups(result.groups) })
+      .then(result => { setGroups(result.groups); setManaged(result.managed) })
       .catch((caught: unknown) => {
         setError(`${t('mcpLoadFailed')}: ${caught instanceof Error ? caught.message : String(caught)}`)
       })
@@ -211,7 +214,10 @@ export function McpSection(_props: { ctx: Context }) {
 
   // The settle poll outlives a toggle by design; stop it when the tab unmounts.
   const disposed = useRef(false)
-  useEffect(() => () => { disposed.current = true }, [])
+  useEffect(() => {
+    disposed.current = false
+    return () => { disposed.current = true }
+  }, [])
 
   // One group may declare the same server name twice; the row id disambiguates.
   const keyOf = (group: McpGroup, server: McpServerRow): string => `${groupKey(group)}::${server.rowId ?? server.serverName}`
@@ -230,14 +236,12 @@ export function McpSection(_props: { ctx: Context }) {
       if (disposed.current) return
       const result = await api.mcpList().catch(() => undefined)
       if (disposed.current) return
-      if (result !== undefined) setGroups(result.groups)
+      if (result !== undefined) { setGroups(result.groups); setManaged(result.managed) }
       const row = result?.groups
         .find(item => groupKey(item) === groupKey(group))
         ?.servers.find(candidate => sameRow(candidate, server))
-      const settled = row === undefined
-        || (enabled
-          ? row.disabled === false && (row.runtime.probe !== 'global' || row.runtime.toolCount > 0)
-          : row.disabled)
+      const settled = result !== undefined && (row === undefined
+        || (row.disabled === !enabled && (row.runtime.probe !== 'global' || row.runtime.mounted === enabled)))
       if (settled || Date.now() >= deadline) {
         setApplying(prev => {
           const next = new Set(prev)
@@ -314,7 +318,20 @@ export function McpSection(_props: { ctx: Context }) {
       <p className={css.intro}>{t('mcpIntro')}</p>
       <p className={css.intro}>{t('mcpNoProject')}</p>
       {notice !== null && <div className={css.pill}>{notice}</div>}
-      {groups !== null && groups.length === 0 && <div className={css.empty}>{t('empty')}</div>}
+      {groups !== null && groups.length === 0 && managed.length === 0 && <div className={css.empty}>{t('empty')}</div>}
+      {managed.length > 0 && (
+        <div className={css.group}>
+          <div className={css.groupHeading}><span>{t('mcpManaged')}</span><span className={css.badge}>{t('mcpReadOnly')}</span></div>
+          <p className={css.intro}>{t('mcpManagedHint')}</p>
+          {managed.map(server => (
+            <div key={server.name} className={css.row}>
+              <StatusDot kind={server.state === 'connected' ? 'connected' : server.state === 'disabled' ? 'disabled' : 'enabled'} />
+              <span className={css.title}>{server.name}</span>
+              <span className={css.desc}>{t(MANAGED_LABELS[server.state])}{server.toolCount !== undefined && ` · ${t('mcpTools', { count: server.toolCount })}`}</span>
+            </div>
+          ))}
+        </div>
+      )}
       {groups !== null && groups.length > 0 && groups.every(group => group.scope === 'profile') && (
         <div className={css.pill}>{t('mcpNoPresetServers')}</div>
       )}

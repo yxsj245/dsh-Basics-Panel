@@ -12,7 +12,8 @@ let root = ''
 
 /** One stored-session snapshot as the persistence backend reports it. */
 interface Snapshot {
-  header: { id: string; cwd?: string; createdAt?: number }
+  header: { id: string; cwd?: string; createdAt?: number; parentSession?: string; origin?: string }
+  formatStatus?: 'current' | 'migration-required'
   eventCount?: number
   sizeBytes?: number
   location?: { kind: string; path?: string }
@@ -171,9 +172,9 @@ describe('archived.list', () => {
       running: ['session-busy'],
     })
     const result = await api['archived.list']()
-    // 装载但空闲：保留徽标，但不再拦住删除。
+    // 装载但空闲的会话也可能持有写入句柄。
     expect(result.rows.find(row => row.id === 'session-idle'))
-      .toMatchObject({ loaded: true, running: false, deletable: true })
+      .toMatchObject({ loaded: true, running: false, deletable: false })
     // 真的在跑回合：仍然拦住删除。
     expect(result.rows.find(row => row.id === 'session-busy'))
       .toMatchObject({ loaded: true, running: true, deletable: false })
@@ -188,7 +189,7 @@ describe('archived.list', () => {
       agentsAbsent: true,
     })
     const result = await api['archived.list']()
-    expect(result.rows[0]).toMatchObject({ loaded: true, running: false, deletable: true })
+    expect(result.rows[0]).toMatchObject({ loaded: true, running: false, deletable: false })
   })
 
   it('only counts an explicit running status as running', async () => {
@@ -207,7 +208,7 @@ describe('archived.list', () => {
     const fc: FeatureContext = { ctx: statusless, resolved: resolveBasicsConfig({ sessionsRoot: root }), sessionCwdOf: () => root }
     const api = registerArchived(fc) as unknown as { 'archived.list': () => Promise<ArchivedList> }
     const result = await api['archived.list']()
-    expect(result.rows[0]).toMatchObject({ loaded: true, running: false, deletable: true })
+    expect(result.rows[0]).toMatchObject({ loaded: true, running: false, deletable: false })
   })
 
   it('does not judge deletability when the stored-session listing fails', async () => {
@@ -313,7 +314,7 @@ describe('archived.delete', () => {
     expect(result.archivedIds).toEqual([])
   })
 
-  it('deletes a loaded but idle session and skips a running one', async () => {
+  it('拒绝删除已装载的空闲会话和正在运行的会话', async () => {
     const idleDirectory = await seedSession('session-idle', 8)
     const busyDirectory = await seedSession('session-busy', 8)
     const { api } = makeApi({
@@ -326,11 +327,10 @@ describe('archived.delete', () => {
       running: ['session-busy'],
     })
 
-    // 装载但空闲：没有驱动在动，产物可以删。
     const idle = await api['archived.delete']({ ids: ['session-idle'] })
-    expect(idle.changed).toEqual(['session-idle'])
-    expect(idle.freedBytes).toBe(8)
-    await expect(stat(idleDirectory)).rejects.toThrow()
+    expect(idle.changed).toEqual([])
+    expect(idle.skipped[0]?.reason).toContain('已装载')
+    expect((await stat(idleDirectory)).isDirectory()).toBe(true)
 
     const busy = await api['archived.delete']({ ids: ['session-busy'] })
     expect(busy.changed).toEqual([])
@@ -340,6 +340,29 @@ describe('archived.delete', () => {
     const other = await api['archived.delete']({ ids: ['session-other'] })
     expect(other.changed).toEqual([])
     expect(other.skipped[0]?.reason).toContain('未归档')
+  })
+
+  it('保留待迁移的父会话及其迁移所需的已升级子代理日志', async () => {
+    const parent = 'session-old-parent'
+    const child = 'session-current-child'
+    const parentDirectory = await seedSession(parent)
+    const childDirectory = await seedSession(child)
+    const { api, holder, detached } = makeApi({
+      archived: [child, parent],
+      snapshots: [
+        { header: { id: parent }, location: jsonlLocation(parent), formatStatus: 'migration-required' },
+        { header: { id: child, origin: 'subagent', parentSession: parent }, location: jsonlLocation(child), formatStatus: 'current' },
+      ],
+    })
+    const { rows } = await api['archived.list']()
+    expect(rows.every(row => row.migrationPending && !row.deletable && row.restorable)).toBe(true)
+    const result = await api['archived.delete']({ ids: [child, parent] })
+    expect(result.changed).toEqual([])
+    expect(result.skipped.map(row => row.reason)).toEqual([expect.stringContaining('迁移'), expect.stringContaining('迁移')])
+    expect(holder.archived).toEqual([child, parent])
+    expect(detached).toEqual([])
+    expect((await stat(parentDirectory)).isDirectory()).toBe(true)
+    expect((await stat(childDirectory)).isDirectory()).toBe(true)
   })
 
   it('skips an id whose directory name would need escaping', async () => {

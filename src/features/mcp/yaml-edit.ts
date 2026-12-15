@@ -35,48 +35,36 @@ function considerRow(map: YAMLMap, target: RowTarget, presetId: string | null): 
   if ((target.presetId ?? null) !== presetId) return undefined
   const config = map.get('config', true)
   const serverName = isMap(config) ? scalarString(config.get('serverName', true)) : ''
-  if (serverName !== '' && serverName === target.serverName) return map
-  if (target.rowId != null && scalarString(map.get('id', true)) === target.rowId) return map
-  return undefined
+  if (serverName === '' || serverName !== target.serverName) return undefined
+  return target.rowId == null || scalarString(map.get('id', true)) === target.rowId ? map : undefined
 }
 
 /**
  * Locate the YAML mapping of the row matching `target`, walking insert lists,
  * entry-group child lists and preset declarations alike.
  */
-function findRowNode(node: unknown, target: RowTarget, presetId: string | null): YAMLMap | undefined {
+function* findRowNodes(node: unknown, target: RowTarget, presetId: string | null): Generator<YAMLMap> {
   if (isSeq(node)) {
-    for (const item of node.items) {
-      const found = findRowNode(item, target, presetId)
-      if (found !== undefined) return found
-    }
-    return undefined
+    for (const item of node.items) yield* findRowNodes(item, target, presetId)
+    return
   }
-  if (!isMap(node)) return undefined
+  if (!isMap(node)) return
   const name = scalarString(node.get('name', true))
   if (isAgentPresetName(name)) {
     // A preset declaration: its rows live under `config.plugins`, and only a
     // target naming this preset may reach them.
     const config = node.get('config', true)
-    if (!isMap(config)) return undefined
+    if (!isMap(config)) return
     const declared = scalarString(config.get('id', true))
-    if (declared === '' || (target.presetId ?? null) !== declared) return undefined
-    return findRowNode(config.get('plugins', true), target, declared)
+    if (declared !== '' && (target.presetId ?? null) === declared) yield* findRowNodes(config.get('plugins', true), target, declared)
+    return
   }
   const insert = node.get('insert', true)
-  if (isSeq(insert)) {
-    for (const item of insert.items) {
-      const found = findRowNode(item, target, presetId)
-      if (found !== undefined) return found
-    }
-  }
+  if (isSeq(insert)) yield* findRowNodes(insert, target, presetId)
   const config = node.get('config', true)
-  if (isSeq(config)) {
-    // An entry group carries its children in `config`.
-    const found = findRowNode(config, target, presetId)
-    if (found !== undefined) return found
-  }
-  return considerRow(node, target, presetId)
+  if (isSeq(config)) yield* findRowNodes(config, target, presetId)
+  const row = considerRow(node, target, presetId)
+  if (row !== undefined) yield row
 }
 
 /**
@@ -92,8 +80,8 @@ export function setRowDisabled(
 ): { ok: boolean; text: string } {
   const doc = parseDocument(text)
   if (doc.errors.length > 0) return { ok: false, text }
-  const row = findRowNode(doc.contents, target, null)
-  if (row === undefined) return { ok: false, text }
+  const [row, duplicate] = findRowNodes(doc.contents, target, null)
+  if (row === undefined || duplicate !== undefined || (isScalar(row.get('disabled', true)) && typeof row.get('disabled') !== 'boolean')) return { ok: false, text }
   if (disabled) row.set('disabled', true)
   else row.delete('disabled')
   return { ok: true, text: doc.toString() }
@@ -124,8 +112,8 @@ export function setRowConfig(
 ): { ok: boolean; text: string } {
   const doc = parseDocument(text)
   if (doc.errors.length > 0) return { ok: false, text }
-  const row = findRowNode(doc.contents, target, null)
-  if (row === undefined) return { ok: false, text }
+  const [row, duplicate] = findRowNodes(doc.contents, target, null)
+  if (row === undefined || duplicate !== undefined) return { ok: false, text }
   const rawConfig: unknown = row.get('config', true)
   const config: YAMLMap = isMap(rawConfig) ? rawConfig : (doc.createNode({}) as YAMLMap)
   if (!isMap(rawConfig)) {

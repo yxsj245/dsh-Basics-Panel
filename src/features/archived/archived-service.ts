@@ -13,7 +13,7 @@
  *   and the accounting slot untouched;
  * - **delete** — remove the session's durable artifact directory, prune its
  *   Workspace accounting slot, then drop it from the archive set. Only
- *   archived sessions that are NOT running are deletable, and the filesystem
+ *   unloaded archived sessions are deletable, and the filesystem
  *   work is driven by a fresh scan of the configured sessions root — never by
  *   a client-supplied path.
  *
@@ -24,8 +24,8 @@
  * - `running` — the session's Agent exists and its status is `running`
  *   (dsh-agent's `AgentStatus`), i.e. a driver is actively draining turns.
  *   This is the same predicate the harness's own session list reports.
- * 删除拒绝本进程正在运行的会话，并验证宿主物化位置与目录匹配。
- * 空闲状态不能证明不存在存储句柄或其他进程写入租约，因此仍有文件级删除边界。
+ * 删除拒绝本进程已装载或待迁移的会话，并验证宿主物化位置与目录匹配。
+ * 文件级操作不协调其他进程的写入租约。
  */
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { dshHomeDisplay, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
@@ -48,6 +48,7 @@ export interface ArchivedSessionRow {
   running: boolean
   /** A durable artifact exists for the id (a dangling archive entry has none). */
   stored: boolean
+  migrationPending: boolean
   /** Whether the panel may restore this row. */
   restorable: boolean
   /** Whether the panel may delete this row. */
@@ -101,6 +102,14 @@ export interface ArchivedMutation {
 /** Message of any thrown value. */
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function needsMigration(id: string, persisted: ReadonlyMap<string, BasicsStoredSession>): boolean {
+  const snapshot = persisted.get(id)
+  if (snapshot?.formatStatus === 'migration-required') return true
+  // DSH 迁移父日志时可能读取子代理日志来重建目录，不能先删掉该来源。
+  const parent = snapshot?.header.parentSession
+  return parent !== undefined && snapshot?.header.origin === 'subagent' && persisted.get(parent)?.formatStatus === 'migration-required'
 }
 
 /** Build the archived feature API. */
@@ -210,19 +219,22 @@ export function registerArchived(fc: FeatureContext): Record<string, (payload: u
       const header = snapshot?.header
       const running = isRunning(agents, id)
       const stored = snapshot !== undefined
+      const loaded = isLoaded(id)
+      const migrationPending = persisted !== undefined && needsMigration(id, persisted)
       return {
         id,
         ...(typeof header?.cwd === 'string' && header.cwd !== '' ? { cwd: header.cwd } : {}),
         ...(typeof header?.createdAt === 'number' ? { createdAt: header.createdAt } : {}),
         ...(typeof snapshot?.sizeBytes === 'number' ? { sizeBytes: snapshot.sizeBytes } : {}),
         ...(typeof snapshot?.eventCount === 'number' ? { eventCount: snapshot.eventCount } : {}),
-        loaded: isLoaded(id),
+        loaded,
         running,
         stored,
+        migrationPending,
         restorable: !resolved.readOnly && writable,
         // 列表仅提供候选资格；删除接口还要重新核实实际目录和宿主 location。
         // 未物化或非 JSONL 的记录不可文件级删除，已确认缺失的条目可清理记账。
-        deletable: !resolved.readOnly && resolved.allowSessionDelete && writable && persisted !== undefined && !running
+        deletable: !resolved.readOnly && resolved.allowSessionDelete && writable && persisted !== undefined && !running && !loaded && !migrationPending
           && (snapshot === undefined || (snapshot.location?.kind === 'jsonl' && typeof snapshot.location.path === 'string' && isAbsolute(snapshot.location.path))),
       }
     })
@@ -285,6 +297,14 @@ export function registerArchived(fc: FeatureContext): Record<string, (payload: u
         skipped.push({ id, reason: '该会话正在运行（Agent 状态为 running），请先结束该回合再删除' })
         continue
       }
+      if (isLoaded(id)) {
+        skipped.push({ id, reason: '该会话仍已装载，请先关闭会话并等待宿主卸载后重试' })
+        continue
+      }
+      if (needsMigration(id, persisted)) {
+        skipped.push({ id, reason: '该会话或其父会话仍需迁移，已保留日志及归档记录' })
+        continue
+      }
       if (!isSafeSessionId(id)) {
         skipped.push({ id, reason: '会话 ID 无法安全映射到目录名，未做删除' })
         continue
@@ -311,9 +331,9 @@ export function registerArchived(fc: FeatureContext): Record<string, (payload: u
           skipped.push({ id, reason: '实际产物与宿主持久化位置不一致，已保留文件及归档记录' })
           continue
         }
-        // 扫描期间 Agent 可能启动回合，删除前再次核实本进程运行态。
-        if (isRunning(agentsOf(), id)) {
-          skipped.push({ id, reason: '该会话正在运行，请先结束该回合再删除' })
+        // 异步扫描期间会话可能重新装载；即使空闲也不能删除。
+        if (isRunning(agentsOf(), id) || isLoaded(id)) {
+          skipped.push({ id, reason: '扫描期间会话已装载或启动，请关闭会话后重试' })
           continue
         }
         freedBytes += await removeSessionArtifact(root, id, artifact.directory)

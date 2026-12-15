@@ -1,5 +1,5 @@
 /**
- * 基础能力面板宿主入口：经宿主 Connection 认证后分派 /basics JSON API。
+ * 基础能力面板宿主入口：经 WebServer 准入后分派 /basics JSON API。
  * 路径授权由各功能重新解析，不信任客户端直接提交的文件路径。
  */
 import { resolveBasicsConfig, Config, type ResolvedBasicsConfig } from './config.ts'
@@ -17,8 +17,7 @@ export type { Context }
 
 export const name = 'dsh-basics-panel'
 
-// DSH 0.2.1 的浏览器认证和可信来源校验统一由 Connection 提供。
-export const inject = ['webServer', 'connection', 'sessions', 'skills', 'tools']
+export const inject = ['webServer', 'sessions', 'skills']
 
 /** 优先使用宿主会话记录的工作目录，尚未装载时才采用客户端摘要。 */
 function sessionCwdOf(ctx: Context, payload: unknown): string {
@@ -48,19 +47,11 @@ export function apply(ctx: Context, config?: Partial<ResolvedBasicsConfig>): voi
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: '/basics/api',
-    handler: async (req, res) => {
+    auth: 'required',
+    handler: async (req, res, peer) => {
       try {
-        const admission = ctx.connection.admit(req)
-        if ('rejection' in admission) {
-          const unauthorized = admission.rejection === 401
-          throw new BasicsError(
-            unauthorized ? 'unauthorized' : 'forbidden',
-            unauthorized ? '登录状态已失效，请重新登录 DSH。' : '请求来源未通过 DSH 安全校验。',
-            admission.rejection,
-          )
-        }
-        // 配置、规则与归档管理仅向宿主所有者开放，不向受限 API Peer 放权。
-        if (admission.peer.principal.kind !== 'owner') {
+        // WebServer 已处理凭据和来源校验；管理路由仍须拒绝非所有者。
+        if (peer?.principal.kind !== 'owner') {
           throw new BasicsError('forbidden', '当前身份无权管理基础能力。', 403)
         }
         if (req.method !== 'POST') {

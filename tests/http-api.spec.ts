@@ -2,7 +2,7 @@ import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { apply, inject } from '../src/index.ts'
-import type { BasicsHostConnection, BasicsWebRoute, Context } from '../src/context-types.ts'
+import type { BasicsPeer, BasicsWebRoute, Context } from '../src/context-types.ts'
 
 const servers: ReturnType<typeof createServer>[] = []
 afterEach(async () => {
@@ -13,15 +13,13 @@ afterEach(async () => {
 })
 
 /** 用真实 HTTP 流验证路由和请求体；认证判断本身在宿主契约测试中验证。 */
-async function boot(admit: BasicsHostConnection['admit'] = () => ({ peer: { principal: { kind: 'owner' } } }), maxBodyBytes = 1024) {
+async function boot(peer: BasicsPeer | null = { principal: { kind: 'owner' } }, maxBodyBytes = 1024) {
   let route: BasicsWebRoute | undefined
   let dispose: (() => void) | undefined
   const snapshot = vi.fn(async () => ({ skills: [], complete: true }))
   const ctx = {
-    connection: { admit },
     sessions: { get: () => undefined },
     skills: { snapshot },
-    tools: { schemas: () => [] },
     get: () => undefined,
     effect: (fn: () => () => void) => { dispose = fn() },
     webServer: { register: (value: BasicsWebRoute) => { route = value; return () => { route = undefined } } },
@@ -29,7 +27,7 @@ async function boot(admit: BasicsHostConnection['admit'] = () => ({ peer: { prin
   apply(ctx, { maxBodyBytes, readOnly: true })
   const server = createServer((req, res) => {
     if (route === undefined) { res.writeHead(404); res.end(); return }
-    void route.handler(req, res)
+    void route.handler(req, res, peer ?? undefined)
   })
   servers.push(server)
   server.listen(0, '127.0.0.1')
@@ -42,13 +40,13 @@ async function boot(admit: BasicsHostConnection['admit'] = () => ({ peer: { prin
     ...(verb === 'GET' ? {} : { body }),
     headers: { 'content-type': 'application/json' },
   })
-  return { ctx, call, snapshot, dispose: () => dispose?.() }
+  return { call, snapshot, auth: route?.auth, dispose: () => dispose?.() }
 }
 
 describe('基础能力 HTTP 路由', () => {
-  it('依赖 Connection，不等待已移除的 webRuntime', () => {
-    expect(inject).toContain('connection')
-    expect(inject).not.toContain('webRuntime')
+  it('要求 WebServer 准入，不重复注入或调用认证服务', async () => {
+    expect(inject).toEqual(['webServer', 'sessions', 'skills'])
+    expect((await boot()).auth).toBe('required')
   })
 
   it.each(['skills.list', 'mcp.list', 'rules.list', 'archived.list'])('认证后 %s 能调用真实功能后端', async method => {
@@ -58,23 +56,11 @@ describe('基础能力 HTTP 路由', () => {
     expect(await response.json()).toMatchObject({ ok: true })
   })
 
-  it.each([401, 403] as const)('宿主拒绝 %s 时不调用后端、不解析非法请求体', async rejection => {
-    const { call, snapshot } = await boot(() => ({ rejection }))
+  it.each([null, { principal: { kind: 'agent' } }])('无所有者身份 %j 时不调用后端、不解析非法请求体', async peer => {
+    const { call, snapshot } = await boot(peer)
     const response = await call('skills.list', '{invalid')
-    expect(response.status).toBe(rejection)
-    expect(await response.json()).toMatchObject({ ok: false, error: { code: rejection === 401 ? 'unauthorized' : 'forbidden' } })
-    expect(snapshot).not.toHaveBeenCalled()
-  })
-
-  it('受限 Peer 即使通过认证也不能进入管理 API', async () => {
-    const { call, snapshot } = await boot(() => ({ peer: { principal: { kind: 'agent' } } }))
-    expect((await call('skills.list')).status).toBe(403)
-    expect(snapshot).not.toHaveBeenCalled()
-  })
-
-  it('认证服务异常不会降级为免认证', async () => {
-    const { call, snapshot } = await boot(() => { throw new Error('认证服务不可用') })
-    expect((await call('skills.list')).status).toBe(500)
+    expect(response.status).toBe(403)
+    expect(await response.json()).toMatchObject({ ok: false, error: { code: 'forbidden' } })
     expect(snapshot).not.toHaveBeenCalled()
   })
 

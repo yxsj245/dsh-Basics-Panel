@@ -20,10 +20,8 @@
  * - everything else is inlined into the bundle,
  * - the purity gate rejects any other @deepseek-ai value import: cross-plugin
  *   collaboration goes through cordis services, never value imports,
- * - CSS Modules compile to hashed class maps and inject <style data-plugin>
- *   tags at factory execution,
- * - each artifact registers itself via window.__ModuleLoader__.load({id,
- *   factory}) with the (require) => exports CJS closure shape.
+ * - CSS Modules 编译为类名映射，样式交给宿主 renderer 随模块安装、更新和移除。
+ * - 两个产物都向模块加载器注册 factory 及延迟样式元数据。
  *
  * Types ship from lib/types (tsc -p tsconfig.build.json), not from tsdown.
  */
@@ -57,8 +55,6 @@ const CLIENT_EXTERNALS = [
   'react-dom',
   'react-dom/client',
   '@deepseek-ai/cordis',
-  '@deepseek-ai/dsh-client-ui-slots',
-  '@deepseek-ai/dsh-client-ui-primitives',
 ]
 
 /**
@@ -80,22 +76,6 @@ const CSS_VIRTUAL_SUFFIX = '.mjs'
 
 const REPOSITORY_ROOT = fileURLToPath(new URL('.', import.meta.url))
 
-/** The style-injection prologue shared by module css and plain css loads. */
-function injectTag(pluginId: string, fileId: string, cssText: string): string {
-  const tagId = `${pluginId}/${fileId.split(/[\\/]/).pop()}`
-  return [
-    `const css = ${JSON.stringify(cssText)};`,
-    `const tagId = ${JSON.stringify(tagId)};`,
-    `if (typeof document !== 'undefined' && document.querySelector('style[data-plugin-css=' + JSON.stringify(tagId) + ']') === null) {`,
-    `  const tag = document.createElement('style');`,
-    `  tag.dataset.plugin = ${JSON.stringify(pluginId)};`,
-    `  tag.dataset.pluginCss = tagId;`,
-    `  tag.textContent = css;`,
-    `  document.head.appendChild(tag);`,
-    `}`,
-  ].join('\n')
-}
-
 /** Rebase a physical lib-relative source onto the repository-shaped URL tree. */
 function browserSourcePath(source: string, sourcemapPath: string): string {
   if (!source.startsWith('.')) return source
@@ -106,6 +86,7 @@ function browserSourcePath(source: string, sourcemapPath: string): string {
 
 /** One client bundle build for a plugin id (see the module doc). */
 function clientBundle(pluginId: string, entryFile: string): UserConfig {
+  const stylesheets = new Map<string, string>()
   return {
     entry: { client: 'src/client/index.tsx' },
     outDir: 'lib',
@@ -127,12 +108,15 @@ function clientBundle(pluginId: string, entryFile: string): UserConfig {
       },
     },
     noExternal: (id: string) => (CLIENT_EXTERNALS.includes(id) ? undefined : true),
-    plugins: [purityGatePlugin(), makeCssPlugin(pluginId)],
+    plugins: [purityGatePlugin(), makeCssPlugin(stylesheets)],
     outputOptions: {
       entryFileNames: entryFile,
       sourcemapPathTransform: browserSourcePath,
       banner: `window.__ModuleLoader__.load({ id: ${JSON.stringify(pluginId)}, factory: (require) => {`,
-      footer: `return module.exports; } });`,
+      footer: () => {
+        const descriptors = Array.from(stylesheets, ([path, css]) => `${JSON.stringify(path)}: { text: () => ${JSON.stringify(css)} }`)
+        return `return module.exports; }, meta: () => ({ stylesheets: { ${descriptors.join(', ')} } }) });`
+      },
       intro: 'var module = { exports: {} }; var exports = module.exports;',
       codeSplitting: false,
     },
@@ -170,8 +154,8 @@ function purityGatePlugin(): BuildPlugin {
   }
 }
 
-/** The shared CSS-inline virtual-module plugin (one <style data-plugin> per file). */
-function makeCssPlugin(pluginId: string): BuildPlugin {
+/** 编译本插件的 CSS Modules；当前样式只使用主题令牌，不引用外部资源。 */
+function makeCssPlugin(stylesheets: Map<string, string>): BuildPlugin {
   return {
     name: 'dsh-css-inline',
     resolveId(source: string, importer: string | undefined) {
@@ -188,6 +172,7 @@ function makeCssPlugin(pluginId: string): BuildPlugin {
       if (!virtualId.startsWith(CSS_VIRTUAL_PREFIX)) return null
       const fileId = virtualId.slice(CSS_VIRTUAL_PREFIX.length, -CSS_VIRTUAL_SUFFIX.length)
       this.addWatchFile(fileId)
+      const path = relative(REPOSITORY_ROOT, fileId).split(sep).join('/')
       const source = await readFile(fileId)
       if (fileId.endsWith('.module.css')) {
         const { code, exports: cssExports } = transform({
@@ -196,17 +181,13 @@ function makeCssPlugin(pluginId: string): BuildPlugin {
           cssModules: { pattern: `[hash]_[local]` },
           minify: true,
         })
+        stylesheets.set(path, code.toString())
         const classMap: Record<string, string> = {}
         for (const [local, exp] of Object.entries(cssExports ?? {})) classMap[local] = exp.name
-        return [
-          injectTag(pluginId, fileId, code.toString()),
-          `export default ${JSON.stringify(classMap)};`,
-        ].join('\n')
+        return `export default ${JSON.stringify(classMap)};`
       }
-      return [
-        injectTag(pluginId, fileId, source.toString('utf8')),
-        'export default "";',
-      ].join('\n')
+      stylesheets.set(path, source.toString('utf8'))
+      return 'export default "";'
     },
   }
 }

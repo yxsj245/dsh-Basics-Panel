@@ -1,8 +1,4 @@
 packages:
   - .
 minimumReleaseAgeExclude:
-  - '@deepseek-ai/dsh-client-connection@0.2.2-rc.1'
-  - '@deepseek-ai/dsh-client-locale@0.2.2-rc.1'
-  - '@deepseek-ai/dsh-client-ui-primitives@0.2.2-rc.1'
-  - '@deepseek-ai/dsh-client-ui-slots@0.2.2-rc.1'
-  - '@deepseek-ai/dsh-home-paths@0.2.2-rc.1'
+  - '@deepseek-ai/dsh-home-paths@0.3.0-rc.2'

@@ -9,7 +9,7 @@ import { readFile, stat } from 'node:fs/promises'
 import type { SkillDefinition, SkillSummary, BasicsAgents, BasicsAgent } from '../../context-types.ts'
 import type { FeatureContext } from '../registry.ts'
 import { BasicsError } from '../../wire.ts'
-import { requireString, optionalString } from '../../wire.ts'
+import { requireString } from '../../wire.ts'
 import { atomicWrite } from '../../atomic.ts'
 import { applySkillEdit, splitSkillFile, type SkillEdit } from './frontmatter.ts'
 
@@ -134,16 +134,10 @@ async function readRawBody(def: SkillDefinition): Promise<{ body: string; mtime?
 export function registerSkills(fc: FeatureContext): Record<string, (payload: unknown) => Promise<unknown> | unknown> {
   const { ctx, resolved } = fc
 
-  const cwdOf = (payload: unknown): string | undefined => {
-    const cwd = optionalString(payload, 'cwd')
-    return cwd === undefined ? fc.sessionCwdOf(payload) : cwd
-  }
-
   /** The most recently registered live top-level Agent (the newest open session). */
   const lastLiveAgent = (agents: BasicsAgents): BasicsAgent | undefined => {
     try {
-      const roots = typeof agents.roots === 'function' ? agents.roots() : agents.list?.() ?? []
-      return roots[roots.length - 1]
+      return agents.list().findLast(agent => agent.session.header.parentSession === undefined)
     } catch {
       return undefined
     }
@@ -171,27 +165,21 @@ export function registerSkills(fc: FeatureContext): Record<string, (payload: unk
         }
       }
       const fallback = lastLiveAgent(agents)
-      if (fallback !== undefined) {
-        return {
-          scope: fallback,
-          ...(typeof fallback.id === 'string' && fallback.id !== '' ? { sessionId: fallback.id } : {}),
-          source: 'fallback',
-        }
-      }
+      if (fallback !== undefined) return { scope: fallback, sessionId: fallback.id, source: 'fallback' }
     }
     return { source: 'none' }
   }
 
+  const cwdOf = (payload: unknown, scope?: BasicsAgent): string => scope?.session.header.cwd || fc.sessionCwdOf(payload)
+
   const view = (payload: unknown): { cwd?: string; scope?: object } => {
-    const cwd = cwdOf(payload)
     const { scope } = resolveScope(payload)
-    return { cwd, ...(scope !== undefined ? { scope } : {}) }
+    return { cwd: cwdOf(payload, scope), ...(scope !== undefined ? { scope } : {}) }
   }
 
   const list = async (payload: unknown): Promise<{ groups: SkillGroup[]; complete: boolean; scopeSource: SkillScopeSource; sessionId?: string }> => {
-    const cwd = cwdOf(payload)
     const { scope, sessionId, source } = resolveScope(payload)
-    const snapshot = await ctx.skills.snapshot({ ...(cwd !== undefined ? { cwd } : {}), ...(scope !== undefined ? { scope } : {}) })
+    const snapshot = await ctx.skills.snapshot({ cwd: cwdOf(payload, scope), ...(scope !== undefined ? { scope } : {}) })
     const groups = new Map<SkillScope, SkillRow[]>()
     for (const summary of snapshot.skills) {
       const scopeKey = scopeOfSource(summary.source)

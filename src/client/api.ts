@@ -151,8 +151,8 @@ export interface McpServerRow {
   url?: string
   headers?: Record<string, string>
   toolCallTimeoutMs?: number
-  /** Live status plus how it was observed ('unknown' → the host cannot tell). */
-  runtime: { mounted: boolean; toolCount: number; probe: 'global' | 'preset' | 'unknown' }
+  /** 激活状态与宿主根可见的登记数，不代表服务器已连接。 */
+  runtime: { mounted: boolean; probe: 'global' | 'preset' | 'unknown'; registeredToolCount?: number }
 }
 
 export interface McpGroup {
@@ -177,6 +177,11 @@ export interface McpConfigPatch {
 
 export interface McpList {
   groups: McpGroup[]
+  managed: {
+    name: string
+    state: 'connected' | 'connecting' | 'reconnecting' | 'waiting-credentials' | 'waiting-authorization' | 'failed' | 'closed' | 'disabled'
+    toolCount?: number
+  }[]
 }
 
 export interface RuleRow {
@@ -226,6 +231,7 @@ export interface ArchivedRow {
   running: boolean
   /** A durable artifact exists for the id. */
   stored: boolean
+  migrationPending: boolean
   restorable: boolean
   deletable: boolean
 }

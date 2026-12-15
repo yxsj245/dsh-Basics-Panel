@@ -54,9 +54,10 @@ function hostCtx(seen: { options?: Record<string, unknown> }, agents: unknown): 
   } as unknown as Context
 }
 
-const agentA = { id: 'session-a', status: 'idle' }
-const agentB = { id: 'session-b', status: 'idle' }
-const agentsWithRoots = { get: (id: string) => (id === 'session-b' ? agentB : undefined), roots: () => [agentA, agentB] }
+const agentA = { id: 'session-a', status: 'idle', session: { header: { cwd: 'C:/a' } } }
+const agentB = { id: 'session-b', status: 'idle', session: { header: { cwd: 'C:/b' } } }
+const child = { id: 'session-child', status: 'idle', session: { header: { cwd: 'C:/child', parentSession: agentB.id } } }
+const agents = { get: (id: string) => (id === 'session-b' ? agentB : undefined), list: () => [agentA, agentB, child] }
 
 describe('skills.list scope resolution (host)', () => {
   const list = async (ctx: Context, payload: Record<string, unknown>): Promise<Record<string, unknown>> => {
@@ -66,30 +67,32 @@ describe('skills.list scope resolution (host)', () => {
 
   it('uses the session the client named', async () => {
     const seen: { options?: Record<string, unknown> } = {}
-    const result = await list(hostCtx(seen, agentsWithRoots), { sessionId: 'session-b', cwd: 'C:/work' })
+    const result = await list(hostCtx(seen, agents), { sessionId: 'session-b', cwd: 'C:/work' })
     expect(seen.options?.scope).toBe(agentB)
+    expect(seen.options?.cwd).toBe('C:/b')
     expect(result.scopeSource).toBe('session')
     expect(result.sessionId).toBe('session-b')
   })
 
-  it('falls back to the newest live Agent when the client cannot name one', async () => {
+  it('找不到当前会话时使用最新顶级 Agent，不误用更晚注册的子代理', async () => {
     const seen: { options?: Record<string, unknown> } = {}
-    const result = await list(hostCtx(seen, agentsWithRoots), {})
+    const result = await list(hostCtx(seen, agents), { cwd: 'C:/other' })
     expect(seen.options?.scope).toBe(agentB)
+    expect(seen.options?.cwd).toBe('C:/b')
     expect(result.scopeSource).toBe('fallback')
     expect(result.sessionId).toBe('session-b')
   })
 
   it('falls back when the named session has no live Agent in this process', async () => {
     const seen: { options?: Record<string, unknown> } = {}
-    const result = await list(hostCtx(seen, agentsWithRoots), { sessionId: 'session-stored' })
+    const result = await list(hostCtx(seen, agents), { sessionId: 'session-stored' })
     expect(seen.options?.scope).toBe(agentB)
     expect(result.scopeSource).toBe('fallback')
   })
 
   it('reports no scope when the host exposes no live Agent', async () => {
     const seen: { options?: Record<string, unknown> } = {}
-    const result = await list(hostCtx(seen, { get: () => undefined, roots: () => [] }), {})
+    const result = await list(hostCtx(seen, { get: () => undefined, list: () => [] }), {})
     expect(seen.options?.scope).toBeUndefined()
     expect(seen.options?.cwd).toBe('C:/fallback')
     expect(result.scopeSource).toBe('none')
