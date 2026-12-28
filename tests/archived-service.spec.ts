@@ -116,7 +116,6 @@ function makeApi(options: {
   }
   const api = registerArchived(fc) as unknown as {
     'archived.list': () => Promise<ArchivedList>
-    'archived.restore': (payload: unknown) => Promise<ArchivedMutation>
     'archived.delete': (payload: unknown) => Promise<ArchivedMutation>
   }
   return { api, holder, detached, presence }
@@ -155,7 +154,8 @@ describe('archived.list', () => {
     expect(result.listingFailed).toBe(false)
     expect(result.maxBatchIds).toBe(200)
     const stored = result.rows.find(row => row.id === 'session-1')
-    expect(stored).toMatchObject({ cwd: 'C:/proj', createdAt: 100, stored: true, loaded: false, running: false, deletable: true, restorable: true })
+    expect(stored).toMatchObject({ cwd: 'C:/proj', createdAt: 100, stored: true, loaded: false, running: false, deletable: true })
+    expect(stored).not.toHaveProperty('restorable')
     // 悬空条目（磁盘上已无产物）同样可删：只清理归档记录。
     const ghost = result.rows.find(row => row.id === 'session-ghost')
     expect(ghost).toMatchObject({ stored: false, deletable: true })
@@ -258,38 +258,25 @@ describe('archived.list', () => {
     expect(after.mounted).toBe(true)
     expect(after.writable).toBe(true)
     expect(after.archivedIds).toEqual(['session-1'])
-    expect(after.rows[0]).toMatchObject({ stored: true, restorable: true })
+    expect(after.rows[0]).toMatchObject({ stored: true, deletable: true })
   })
 
   it('refuses every mutation in read-only mode', async () => {
     const { api } = makeApi({ archived: ['session-1'], snapshots: [], config: { readOnly: true } })
-    await expect(api['archived.restore']({ ids: ['session-1'] })).rejects.toBeInstanceOf(BasicsError)
     await expect(api['archived.delete']({ ids: ['session-1'] })).rejects.toBeInstanceOf(BasicsError)
   })
 })
 
-describe('archived.restore', () => {
-  it('drops the ids from the archive set and reports the absent ones', async () => {
-    await seedSession('session-1')
-    const { api, holder } = makeApi({ archived: ['session-1', 'session-2'], snapshots: [] })
-    const result = await api['archived.restore']({ ids: ['session-1', 'session-nope', 'session-1'] })
-    expect(result.changed).toEqual(['session-1'])
-    expect(result.skipped).toEqual([{ id: 'session-nope', reason: '该会话不在归档集合中' }])
-    expect(result.archivedIds).toEqual(['session-2'])
-    expect(holder.archived).toEqual(['session-2'])
-  })
-
+describe('archived.delete', () => {
   it('rejects an empty or oversized id list', async () => {
     const { api } = makeApi({ archived: ['session-1'], snapshots: [], config: { maxBatchIds: 1 } })
-    await expect(api['archived.restore']({ ids: [] })).rejects.toBeInstanceOf(BasicsError)
-    await expect(api['archived.restore']({ ids: ['a', 'b'] })).rejects.toBeInstanceOf(BasicsError)
+    await expect(api['archived.delete']({ ids: [] })).rejects.toBeInstanceOf(BasicsError)
+    await expect(api['archived.delete']({ ids: ['a', 'b'] })).rejects.toBeInstanceOf(BasicsError)
     // 原始列表长度先于去重校验，避免超长请求换来实现里的长扫描。
-    await expect(api['archived.restore']({ ids: ['a', 'a'] })).rejects.toBeInstanceOf(BasicsError)
-    await expect(api['archived.restore']({ ids: [42] })).rejects.toBeInstanceOf(BasicsError)
+    await expect(api['archived.delete']({ ids: ['a', 'a'] })).rejects.toBeInstanceOf(BasicsError)
+    await expect(api['archived.delete']({ ids: [42] })).rejects.toBeInstanceOf(BasicsError)
   })
-})
 
-describe('archived.delete', () => {
   it('removes the artifacts, prunes the workspace slot, and clears the archive entry', async () => {
     const directory = await seedSession('session-1', 12)
     const { api, holder, detached } = makeApi({
@@ -355,7 +342,7 @@ describe('archived.delete', () => {
       ],
     })
     const { rows } = await api['archived.list']()
-    expect(rows.every(row => row.migrationPending && !row.deletable && row.restorable)).toBe(true)
+    expect(rows.every(row => row.migrationPending && !row.deletable)).toBe(true)
     const result = await api['archived.delete']({ ids: [child, parent] })
     expect(result.changed).toEqual([])
     expect(result.skipped.map(row => row.reason)).toEqual([expect.stringContaining('迁移'), expect.stringContaining('迁移')])

@@ -232,7 +232,6 @@ export interface ArchivedRow {
   /** A durable artifact exists for the id. */
   stored: boolean
   migrationPending: boolean
-  restorable: boolean
   deletable: boolean
 }
 
@@ -256,7 +255,7 @@ export interface ArchivedSkip {
   reason: string
 }
 
-/** The restore/delete result. */
+/** 归档删除结果。 */
 export interface ArchivedMutation {
   ok: true
   changed: string[]
@@ -306,9 +305,6 @@ export const api = {
   },
   archivedList(): Promise<ArchivedList> {
     return call('archived.list', {})
-  },
-  archivedRestore(ids: string[]): Promise<ArchivedMutation> {
-    return call('archived.restore', { ids })
   },
   archivedDelete(ids: string[]): Promise<ArchivedMutation> {
     return call('archived.delete', { ids })

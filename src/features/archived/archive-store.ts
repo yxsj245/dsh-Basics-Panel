@@ -3,9 +3,7 @@
  * drop ids from it durably.
  *
  * DSH keeps the set in the `workspace` domain's global singleton, owned by
- * `ctx.workspaceRegistry`. Restoring a session means removing its id from that
- * set — the session's own log and its Workspace accounting slot are never
- * touched, so a restore puts the row back exactly where it was.
+ * `ctx.workspaceRegistry`. 此模块仅在删除会话后清理归档记账；它本身不操作会话日志或工作区归属。
  *
  * Write path selection (the upstream set is one-way on older builds):
  * 1. `registry.unarchiveSession(id)` — the public API on DSH builds that ship
@@ -133,7 +131,7 @@ export function createArchiveStore(ctx: Context): ArchiveStore {
       return registry.state === next
     }
     if (!('state' in registry) || typeof global?.set !== 'function') {
-      throw new BasicsError('archive-error', '当前 DSH 版本未暴露归档集合的写入通道，无法恢复会话', 500)
+      throw new BasicsError('archive-error', '当前 DSH 无法写入归档集合，不能清理归档记录', 500)
     }
     try {
       const snapshot = registry.state
@@ -172,7 +170,7 @@ export function createArchiveStore(ctx: Context): ArchiveStore {
       const current = readState(registry, global)
       const currentIds = toStringList(current?.archivedSessionIds)
       if (current === undefined || currentIds === undefined) {
-        throw new BasicsError('archive-error', '无法读取 DSH 的归档集合状态，无法恢复会话', 500)
+        throw new BasicsError('archive-error', '无法读取 DSH 的归档集合状态，不能清理归档记录', 500)
       }
       const filtered = currentIds.filter(id => !wanted.has(id))
       if (filtered.length === currentIds.length) return

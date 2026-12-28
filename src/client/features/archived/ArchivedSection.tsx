@@ -1,17 +1,12 @@
 /**
- * Archived-sessions feature UI: list every archived session (the registry's
- * one-way archive set joined with the durable session listing), restore a
- * selection, and delete single rows, a selection, or everything at once.
+ * 归档会话列表，支持删除单项、选中项或全部可删除项。
  *
  * Titles and last-activity come from the client session feed the sidebar uses
  * (`ctx.sessions.list`), so the panel shows exactly the labels the user sees
  * there; the host contributes the storage facts. Every destructive action goes
  * through an inline confirmation that names the count, and the host re-checks
  * each id (archived, not running, artifact found) before touching the disk.
- * A row carries two independent liveness flags: `running` (an Agent is draining
- * turns — deletion is blocked) and `loaded` (the session object merely sits in
- * this process's memory, which archiving never unloads — deletion is allowed
- * behind an explicit warning).
+ * 已装载或运行中的会话均不可删除。
  */
 import { useEffect, useMemo, useState } from 'react'
 import type { Context } from '../../../context-types.ts'
@@ -45,9 +40,7 @@ function formatTime(time: number): string {
 }
 
 /**
- * Re-pull the sidebar's session-list baseline (best-effort): a deleted session
- * stays in the client feed until the next pull, and a restored one is already
- * back through the Workspace archive frame.
+ * 删除后尽力刷新侧边栏的会话列表。
  */
 function refreshSessionList(ctx: Context): void {
   const refresh = ctx.sessions.refresh
@@ -59,19 +52,13 @@ function refreshSessionList(ctx: Context): void {
   }
 }
 
-/** The pending destructive action awaiting confirmation. */
-interface PendingAction {
-  kind: 'restore' | 'delete'
-  ids: string[]
-}
-
 export function ArchivedSection(props: { ctx: Context }) {
   const { ctx } = props
   const [data, setData] = useState<ArchivedList | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [selected, setSelected] = useState<string[]>([])
-  const [pending, setPending] = useState<PendingAction | null>(null)
+  const [pendingIds, setPendingIds] = useState<string[] | null>(null)
   const [busy, setBusy] = useState(false)
   const [titles, setTitles] = useState<Record<string, string>>({})
 
@@ -86,9 +73,8 @@ export function ArchivedSection(props: { ctx: Context }) {
     api.archivedList()
       .then(result => {
         setData(result)
-        // 列表刷新后剔除已消失的选择。
-        const alive = new Set(result.rows.map(row => row.id))
-        setSelected(previous => previous.filter(id => alive.has(id)))
+        const deletable = new Set(result.rows.filter(row => row.deletable).map(row => row.id))
+        setSelected(previous => previous.filter(id => deletable.has(id)))
       })
       .catch((caught: unknown) => {
         setError(caught instanceof Error ? caught.message : String(caught))
@@ -114,39 +100,36 @@ export function ArchivedSection(props: { ctx: Context }) {
 
   const rows = useMemo(() => data?.rows ?? [], [data])
   const selectedSet = useMemo(() => new Set(selected), [selected])
-  const restorableSelected = rows.filter(row => selectedSet.has(row.id) && row.restorable).map(row => row.id)
-  const deletableSelected = rows.filter(row => selectedSet.has(row.id) && row.deletable).map(row => row.id)
   const deletableAll = rows.filter(row => row.deletable).map(row => row.id)
-  const allSelected = rows.length > 0 && selected.length === rows.length
+  const deletableSelected = deletableAll.filter(id => selectedSet.has(id))
+  const allSelected = deletableAll.length > 0 && deletableSelected.length === deletableAll.length
 
   const toggleAll = (): void => {
-    setSelected(allSelected ? [] : rows.map(row => row.id))
+    setSelected(allSelected ? [] : deletableAll)
   }
 
   const toggleOne = (id: string): void => {
     setSelected(previous => (previous.includes(id) ? previous.filter(item => item !== id) : [...previous, id]))
   }
 
-  /** Run one confirmed action (chunked to the host's batch cap) and fold the result into the notice area. */
-  const run = (action: PendingAction): void => {
+  const run = (ids: string[]): void => {
     setBusy(true)
     setNotice(null)
     setError(null)
     const chunkSize = Math.max(1, data?.maxBatchIds ?? DEFAULT_BATCH_IDS)
-    const call = action.kind === 'delete' ? api.archivedDelete : api.archivedRestore
-    runInBatches(action.ids, chunkSize, call)
-      .then((result: ArchivedMutation) => {
+    deleteInBatches(ids, chunkSize)
+      .then(result => {
         const changed = new Set(result.changed)
         setSelected(previous => previous.filter(id => !changed.has(id)))
-        setPending(null)
+        setPendingIds(null)
         setBusy(false)
-        if (action.kind === 'delete' && result.changed.length > 0) refreshSessionList(ctx)
+        if (result.changed.length > 0) refreshSessionList(ctx)
         load({ keepNotice: true })
-        setNotice(describeResult(action.kind, result))
+        setNotice(describeResult(result))
       })
       .catch((caught: unknown) => {
         setError(caught instanceof Error ? caught.message : String(caught))
-        setPending(null)
+        setPendingIds(null)
         setBusy(false)
       })
   }
@@ -181,7 +164,7 @@ export function ArchivedSection(props: { ctx: Context }) {
           <input
             type="checkbox"
             checked={allSelected}
-            disabled={rows.length === 0}
+            disabled={disabled || deletableAll.length === 0}
             aria-label={t('archivedSelectAll')}
             onChange={toggleAll}
           />
@@ -195,17 +178,9 @@ export function ArchivedSection(props: { ctx: Context }) {
         </span>
         <button
           type="button"
-          className={css.button}
-          disabled={disabled || restorableSelected.length === 0}
-          onClick={() => { setPending({ kind: 'restore', ids: restorableSelected }) }}
-        >
-          {t('archivedRestoreSelected')}
-        </button>
-        <button
-          type="button"
           className={`${css.button} ${css.buttonDanger}`}
           disabled={disabled || !list.deleteEnabled || deletableSelected.length === 0}
-          onClick={() => { setPending({ kind: 'delete', ids: deletableSelected }) }}
+          onClick={() => { setPendingIds(deletableSelected) }}
         >
           {t('archivedDeleteSelected')}
         </button>
@@ -213,7 +188,7 @@ export function ArchivedSection(props: { ctx: Context }) {
           type="button"
           className={`${css.button} ${css.buttonDanger}`}
           disabled={disabled || !list.deleteEnabled || deletableAll.length === 0}
-          onClick={() => { setPending({ kind: 'delete', ids: deletableAll }) }}
+          onClick={() => { setPendingIds(deletableAll) }}
         >
           {t('archivedDeleteAll')}
         </button>
@@ -225,27 +200,23 @@ export function ArchivedSection(props: { ctx: Context }) {
       {notice !== null && <div className={css.pill}>{notice}</div>}
       {error !== null && <div className={css.error} role="alert">{error}</div>}
 
-      {pending !== null && (
+      {pendingIds !== null && (
         <div
-          className={pending.kind === 'delete' ? `${css.confirmBar} ${css.confirmBarDanger}` : css.confirmBar}
+          className={`${css.confirmBar} ${css.confirmBarDanger}`}
           role="alertdialog"
           aria-label={t('archivedConfirm')}
         >
-          <span>
-            {pending.kind === 'delete'
-              ? t('archivedConfirmDelete', { count: pending.ids.length })
-              : t('archivedConfirmRestore', { count: pending.ids.length })}
-          </span>
-          {pending.kind === 'delete' && <span className={css.note}>{t('archivedNote')}</span>}
+          <span>{t('archivedConfirmDelete', { count: pendingIds.length })}</span>
+          <span className={css.note}>{t('archivedNote')}</span>
           <div className={css.editorActions}>
-            <button type="button" className={css.button} disabled={busy} onClick={() => { setPending(null) }}>
+            <button type="button" className={css.button} disabled={busy} onClick={() => { setPendingIds(null) }}>
               {t('archivedCancel')}
             </button>
             <button
               type="button"
-              className={`${css.button} ${pending.kind === 'delete' ? css.buttonDanger : css.buttonPrimary}`}
-              disabled={busy}
-              onClick={() => { run(pending) }}
+              className={`${css.button} ${css.buttonDanger}`}
+              disabled={disabled || !list.deleteEnabled}
+              onClick={() => { run(pendingIds) }}
             >
               {busy ? t('archivedWorking') : t('archivedConfirm')}
             </button>
@@ -265,8 +236,7 @@ export function ArchivedSection(props: { ctx: Context }) {
             readOnly={list.readOnly || !list.writable}
             deleteEnabled={list.deleteEnabled}
             onToggle={() => { toggleOne(row.id) }}
-            onRestore={() => { setPending({ kind: 'restore', ids: [row.id] }) }}
-            onDelete={() => { setPending({ kind: 'delete', ids: [row.id] }) }}
+            onDelete={() => { setPendingIds([row.id]) }}
           />
         ))}
       </div>
@@ -284,10 +254,10 @@ function ArchivedRowItem(props: {
   readOnly: boolean
   deleteEnabled: boolean
   onToggle: () => void
-  onRestore: () => void
   onDelete: () => void
 }) {
-  const { row, title, checked, busy, readOnly, deleteEnabled, onToggle, onRestore, onDelete } = props
+  const { row, title, checked, busy, readOnly, deleteEnabled, onToggle, onDelete } = props
+  const disabled = busy || readOnly || !deleteEnabled || !row.deletable
   const facts: string[] = []
   if (row.createdAt !== undefined) facts.push(t('archivedCreatedAt', { time: formatTime(row.createdAt) }))
   if (row.sizeBytes !== undefined) facts.push(formatBytes(row.sizeBytes))
@@ -297,7 +267,7 @@ function ArchivedRowItem(props: {
       <input
         type="checkbox"
         checked={checked}
-        disabled={busy}
+        disabled={disabled}
         aria-label={title ?? row.id}
         onChange={onToggle}
       />
@@ -314,16 +284,8 @@ function ArchivedRowItem(props: {
       <div className={css.rowActions}>
         <button
           type="button"
-          className={css.button}
-          disabled={busy || readOnly || !row.restorable}
-          onClick={onRestore}
-        >
-          {t('archivedRestore')}
-        </button>
-        <button
-          type="button"
           className={`${css.button} ${css.buttonDanger}`}
-          disabled={busy || readOnly || !deleteEnabled || !row.deletable}
+          disabled={disabled}
           onClick={onDelete}
         >
           {t('archivedDelete')}
@@ -333,13 +295,9 @@ function ArchivedRowItem(props: {
   )
 }
 
-/** Build the human-readable summary of one restore/delete result. */
-function describeResult(kind: 'restore' | 'delete', result: ArchivedMutation): string {
-  const parts: string[] = [
-    kind === 'delete'
-      ? t('archivedDeleted', { count: result.changed.length, size: formatBytes(result.freedBytes) })
-      : t('archivedRestored', { count: result.changed.length }),
-  ]
+/** 汇总删除结果和跳过原因。 */
+function describeResult(result: ArchivedMutation): string {
+  const parts = [t('archivedDeleted', { count: result.changed.length, size: formatBytes(result.freedBytes) })]
   if (result.skipped.length > 0) {
     const reasons = [...new Set(result.skipped.map(item => item.reason))].join('；')
     parts.push(t('archivedSkipped', { count: result.skipped.length, reasons }))
@@ -355,14 +313,9 @@ function describeResult(kind: 'restore' | 'delete', result: ArchivedMutation): s
  * already done instead of interleaving writes.
  * @param ids - target session ids (already unique).
  * @param size - maximum ids per call.
- * @param call - the API method to invoke per batch.
  * @returns the merged result of every completed batch.
  */
-async function runInBatches(
-  ids: string[],
-  size: number,
-  call: (batch: string[]) => Promise<ArchivedMutation>,
-): Promise<ArchivedMutation> {
+async function deleteInBatches(ids: string[], size: number): Promise<ArchivedMutation> {
   const merged: ArchivedMutation = {
     ok: true,
     changed: [],
@@ -374,7 +327,7 @@ async function runInBatches(
   const warnings: string[] = []
   for (let index = 0; index < ids.length; index += size) {
     const batch = ids.slice(index, index + size)
-    const result = await call(batch)
+    const result = await api.archivedDelete(batch)
     merged.changed.push(...result.changed)
     merged.skipped.push(...result.skipped)
     merged.freedBytes += result.freedBytes

@@ -1,16 +1,8 @@
 /**
- * Archived-sessions feature (host): list every archived session, restore a
- * selection, and delete a selection.
- *
- * DSH archives one-way (a session hidden from every grouping surface keeps its
- * log and its Workspace slot; older builds expose no unarchive action), so this
- * feature supplies the missing surface:
+ * 归档会话宿主接口：列出归档会话，或永久删除通过校验的会话。
  * - **list** — the registry-global archive set joined with the durable session
  *   listing (cwd, size, event count) and this process's liveness, so the panel
  *   can also show archive entries whose artifacts are already gone;
- * - **restore** — drop ids from the archive set (durable, in-memory, and the
- *   `domain/changed` event every Workspace surface follows), leaving the log
- *   and the accounting slot untouched;
  * - **delete** — remove the session's durable artifact directory, prune its
  *   Workspace accounting slot, then drop it from the archive set. Only
  *   unloaded archived sessions are deletable, and the filesystem
@@ -49,8 +41,6 @@ export interface ArchivedSessionRow {
   /** A durable artifact exists for the id (a dangling archive entry has none). */
   stored: boolean
   migrationPending: boolean
-  /** Whether the panel may restore this row. */
-  restorable: boolean
   /** Whether the panel may delete this row. */
   deletable: boolean
 }
@@ -68,7 +58,7 @@ export interface ArchivedList {
   readOnly: boolean
   /** Whether delete is enabled by configuration. */
   deleteEnabled: boolean
-  /** Upper bound on the ids one restore/delete call may address. */
+  /** 单次删除请求允许的会话数量上限。 */
   maxBatchIds: number
   /** Whether the durable session listing could be read. */
   listingFailed: boolean
@@ -82,7 +72,7 @@ export interface ArchivedSkip {
   reason: string
 }
 
-/** The restore/delete result. */
+/** 归档删除结果。 */
 export interface ArchivedMutation {
   ok: true
   /** Ids the operation actually changed. */
@@ -91,7 +81,7 @@ export interface ArchivedMutation {
   skipped: ArchivedSkip[]
   /** The complete archive set after the operation. */
   archivedIds: string[]
-  /** Bytes removed from disk (delete only). */
+  /** 删除的磁盘字节数。 */
   freedBytes: number
   /** Set when the durable write landed but the process snapshot could not be resynchronized. */
   staleSnapshot: boolean
@@ -231,7 +221,6 @@ export function registerArchived(fc: FeatureContext): Record<string, (payload: u
         running,
         stored,
         migrationPending,
-        restorable: !resolved.readOnly && writable,
         // 列表仅提供候选资格；删除接口还要重新核实实际目录和宿主 location。
         // 未物化或非 JSONL 的记录不可文件级删除，已确认缺失的条目可清理记账。
         deletable: !resolved.readOnly && resolved.allowSessionDelete && writable && persisted !== undefined && !running && !loaded && !migrationPending
@@ -251,21 +240,6 @@ export function registerArchived(fc: FeatureContext): Record<string, (payload: u
       maxBatchIds: resolved.maxBatchIds,
       listingFailed: persisted === undefined,
       sessionsRoot: displayRoot(),
-    }
-  }
-
-  const restore = async (payload: unknown): Promise<ArchivedMutation> => {
-    if (resolved.readOnly) throw new BasicsError('read-only', '面板处于只读模式', 403)
-    const ids = requireStringList(payload, 'ids', resolved.maxBatchIds)
-    const result = await store.drop(ids)
-    const absent = new Set(result.absent)
-    return {
-      ok: true,
-      changed: ids.filter(id => !absent.has(id)),
-      skipped: result.absent.map(id => ({ id, reason: '该会话不在归档集合中' })),
-      archivedIds: result.archivedIds,
-      freedBytes: 0,
-      staleSnapshot: result.staleSnapshot,
     }
   }
 
@@ -367,7 +341,6 @@ export function registerArchived(fc: FeatureContext): Record<string, (payload: u
 
   return {
     'archived.list': list,
-    'archived.restore': restore,
     'archived.delete': remove,
   }
 }

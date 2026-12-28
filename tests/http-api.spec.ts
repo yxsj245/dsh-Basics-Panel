@@ -81,9 +81,16 @@ describe('基础能力 HTTP 路由', () => {
 
   it('只读部署仍拒绝全部修改方法', async () => {
     const { call } = await boot()
-    for (const method of ['skills.save', 'mcp.save', 'mcp.setEnabled', 'rules.save', 'rules.create', 'archived.restore', 'archived.delete']) {
+    for (const method of ['skills.save', 'mcp.save', 'mcp.setEnabled', 'rules.save', 'rules.create', 'archived.delete']) {
       expect((await call(method)).status).toBe(403)
     }
+  })
+
+  it('归档恢复接口已移除', async () => {
+    const { call } = await boot()
+    const response = await call('archived.restore', JSON.stringify({ ids: ['test-session'] }))
+    expect(response.status).toBe(404)
+    expect(await response.json()).toMatchObject({ ok: false, error: { code: 'not-found' } })
   })
 
   it('作用域卸载移除路由', async () => {
